@@ -8,6 +8,7 @@ package rdpdr
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -115,25 +116,27 @@ const (
 
 // NTSTATUS codes (subset used by MS-RDPEFS)
 const (
-	StatusSuccess           uint32 = 0x00000000
-	StatusNoMoreFiles       uint32 = 0x80000006
-	StatusAccessDenied      uint32 = 0xC0000022
-	StatusObjectNameInvalid uint32 = 0xC0000033
-	StatusObjectNameNotFound uint32 = 0xC0000034
-	StatusObjectNameCollision uint32 = 0xC0000035
-	StatusNoSuchFile        uint32 = 0xC000000F
-	StatusNotADirectory     uint32 = 0xC0000103
-	StatusFileIsADirectory  uint32 = 0xC00000BA
-	StatusNotSupported      uint32 = 0xC00000BB
-	StatusDirectoryNotEmpty uint32 = 0xC0000101
-	StatusInvalidParameter     uint32 = 0xC000000D
-	StatusInvalidDeviceRequest uint32 = 0xC0000010
-	StatusNotAReparsePoint     uint32 = 0xC0000275
-	StatusObjectPathNotFound uint32 = 0xC000003A
-	StatusDiskFull          uint32 = 0xC000007F
-	StatusEndOfFile         uint32 = 0xC0000011
-	StatusUnsuccessful         uint32 = 0xC0000001
-	StatusTooManyOpenedFiles   uint32 = 0xC000011F
+	StatusSuccess               uint32 = 0x00000000
+	StatusNoMoreFiles           uint32 = 0x80000006
+	StatusInvalidHandle         uint32 = 0xC0000008
+	StatusInsufficientResources uint32 = 0xC000009A
+	StatusAccessDenied          uint32 = 0xC0000022
+	StatusObjectNameInvalid     uint32 = 0xC0000033
+	StatusObjectNameNotFound    uint32 = 0xC0000034
+	StatusObjectNameCollision   uint32 = 0xC0000035
+	StatusNoSuchFile            uint32 = 0xC000000F
+	StatusNotADirectory         uint32 = 0xC0000103
+	StatusFileIsADirectory      uint32 = 0xC00000BA
+	StatusNotSupported          uint32 = 0xC00000BB
+	StatusDirectoryNotEmpty     uint32 = 0xC0000101
+	StatusInvalidParameter      uint32 = 0xC000000D
+	StatusInvalidDeviceRequest  uint32 = 0xC0000010
+	StatusNotAReparsePoint      uint32 = 0xC0000275
+	StatusObjectPathNotFound    uint32 = 0xC000003A
+	StatusDiskFull              uint32 = 0xC000007F
+	StatusEndOfFile             uint32 = 0xC0000011
+	StatusUnsuccessful          uint32 = 0xC0000001
+	StatusTooManyOpenedFiles    uint32 = 0xC000011F
 )
 
 // Create disposition values (MS-SMB2 2.2.13)
@@ -163,6 +166,7 @@ const (
 	FileRenameInformation         uint32 = 10
 	FileNamesInformation          uint32 = 12
 	FileDispositionInformation    uint32 = 13
+	FileAllocationInformation    uint32 = 19
 	FileEndOfFileInformation      uint32 = 20
 	FileAttributeTagInformation   uint32 = 35
 )
@@ -218,16 +222,87 @@ type Handler struct {
 	serverIOCode1    uint32 // server's ioCode1 from general capability
 	mu           sync.Mutex
 	devices      map[uint32]Device
+
+	// I/O requests run on one goroutine of their own, in the order they
+	// arrive, so a slow disk never holds up the connection's receive loop
+	// and with it the screen.
+	irpMu    sync.Mutex
+	irpReady *sync.Cond
+	irps     []*IORequest
+	irpBytes int  // payload bytes queued
+	closed   bool // Close was called: the worker ends, nothing more queues
+
+	// sendMu orders sends against Close: once Close returns nothing more is
+	// sent, so a completion still being worked out when the connection ends
+	// cannot reach the next connection, where completion IDs start over.
+	sendMu     sync.RWMutex
+	sendClosed bool
+}
+
+// send writes a PDU to the channel unless the handler is closed.
+func (h *Handler) send(pdu []byte) error {
+	h.sendMu.RLock()
+	defer h.sendMu.RUnlock()
+	if h.sendClosed {
+		return errHandlerClosed
+	}
+	return h.sendFn(pdu)
+}
+
+var errHandlerClosed = errors.New("rdpdr: handler closed")
+
+// maxQueuedIRPBytes bounds the payload waiting for the worker; beyond it a
+// request is failed at once rather than held.
+const maxQueuedIRPBytes = 64 << 20
+
+// maxQueuedIRPs bounds the requests waiting for the worker, whatever their
+// size.
+const maxQueuedIRPs = 4096
+
+// emptyResponse is the body of a completion that carries no data for a
+// request of the major function: the Length or FileId fields and padding
+// MS-RDPEFS 2.2.1.5 gives each response, all zero.
+func emptyResponse(major uint32) []byte {
+	switch major {
+	case IrpCreate, IrpClose, IrpWrite, IrpDirControl, IrpLockControl:
+		return make([]byte, 5)
+	default:
+		return make([]byte, 4)
+	}
 }
 
 // NewHandler creates an RDPDR handler.
 // sendFn writes data to the "rdpdr" static virtual channel.
 func NewHandler(sendFn func([]byte) error, log *slog.Logger, computerName string) *Handler {
-	return &Handler{
+	h := &Handler{
 		sendFn:       sendFn,
 		log:          log,
 		computerName: computerName,
 		devices:      make(map[uint32]Device),
+	}
+	h.irpReady = sync.NewCond(&h.irpMu)
+	go h.runIRPs()
+	return h
+}
+
+// runIRPs handles queued I/O requests until Close.
+func (h *Handler) runIRPs() {
+	for {
+		h.irpMu.Lock()
+		for len(h.irps) == 0 && !h.closed {
+			h.irpReady.Wait()
+		}
+		if h.closed {
+			h.irps = nil
+			h.irpMu.Unlock()
+			return
+		}
+		req := h.irps[0]
+		h.irps[0] = nil
+		h.irps = h.irps[1:]
+		h.irpBytes -= len(req.Payload)
+		h.irpMu.Unlock()
+		h.dispatchIRP(req)
 	}
 }
 
@@ -267,13 +342,25 @@ func (h *Handler) AddSmartcard(deviceID uint32, backend ScardBackend) {
 }
 
 // Close releases resources held by RDPDR devices. In particular, it cancels
-// outstanding blocking smartcard operations so their goroutines can exit.
+// outstanding blocking smartcard operations so their goroutines can exit,
+// and closes the files the server left open on the drives. Nothing is sent
+// once it returns, and queued I/O requests are dropped.
 func (h *Handler) Close() {
+	h.sendMu.Lock()
+	h.sendClosed = true
+	h.sendMu.Unlock()
+	h.irpMu.Lock()
+	h.closed = true
+	h.irpReady.Broadcast()
+	h.irpMu.Unlock()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, dev := range h.devices {
-		if sc, ok := dev.(*SmartcardDevice); ok {
-			sc.Close()
+		switch dev := dev.(type) {
+		case *SmartcardDevice:
+			dev.Close()
+		case *DiskDevice:
+			dev.Close()
 		}
 	}
 }
@@ -340,7 +427,7 @@ func (h *Handler) handleServerAnnounce(body []byte) {
 	binary.LittleEndian.PutUint16(reply[6:8], 0x000C) // versionMinor = RDP6X (max supported)
 	binary.LittleEndian.PutUint32(reply[8:12], h.clientID)
 
-	if err := h.sendFn(reply); err != nil {
+	if err := h.send(reply); err != nil {
 		h.log.LogAttrs(context.Background(), slog.LevelError, "send announce reply failed",
 			slog.Any("err", err))
 		return
@@ -365,7 +452,7 @@ func (h *Handler) sendClientName() {
 	binary.LittleEndian.PutUint32(pdu[12:16], uint32(len(nameUTF16)))
 	copy(pdu[16:], nameUTF16)
 
-	if err := h.sendFn(pdu); err != nil {
+	if err := h.send(pdu); err != nil {
 		h.log.LogAttrs(context.Background(), slog.LevelError, "send client name failed",
 			slog.Any("err", err))
 	}
@@ -513,7 +600,7 @@ func (h *Handler) sendCoreCapResponse() {
 		binary.LittleEndian.PutUint32(pdu[off+4:off+8], GeneralCapVersion1)
 	}
 
-	if err := h.sendFn(pdu); err != nil {
+	if err := h.send(pdu); err != nil {
 		h.log.LogAttrs(context.Background(), slog.LevelError, "send core cap response failed",
 			slog.Any("err", err))
 	}
@@ -548,7 +635,10 @@ func (h *Handler) trySendCapAndDeviceList() {
 	h.sendCoreCapResponse()
 	// Send empty device list pre-logon. All devices (disk, serial, parallel)
 	// are announced after Server User Logged On (MS-RDPEFS 3.2.5.1.4).
-	h.sendDeviceListFiltered(false)
+	// Unless the user is logged on already (the handshake run again
+	// in a session) or the server speaks RDP 5.1 (minor 0x0005), which sends
+	// no User Logged On; both get the drives now, as FreeRDP does.
+	h.sendDeviceListFiltered(h.userLoggedOn || h.versionMinor == 0x0005)
 }
 
 // handleUserLoggedOn processes Server User Logged On and announces disk devices.
@@ -597,8 +687,12 @@ func (h *Handler) sendDeviceListFiltered(includeDevices bool) {
 			copy(dosName[:], s)
 			prnIdx++
 		} else {
-			// PreferredDosName: max 7 ASCII chars + null, replace non-ASCII with '_'
-			for i := 0; i < 7 && i < len(name); i++ {
+			// PreferredDosName: up to 8 ASCII chars, non-ASCII replaced with
+			// '_'. An 8-character name fills the field with no null, as
+			// FreeRDP sends it. MS-RDPEFS 2.2.1.3 asks for a null (7
+			// characters at most), but xrdp reads all 8 bytes and names the
+			// drive by this field alone.
+			for i := 0; i < len(dosName) && i < len(name); i++ {
 				c := name[i]
 				if c > 0x7F {
 					c = '_'
@@ -651,7 +745,7 @@ func (h *Handler) sendDeviceListFiltered(includeDevices bool) {
 			slog.String("hex", fmt.Sprintf("%x", pdu)))
 	}
 
-	if err := h.sendFn(pdu); err != nil {
+	if err := h.send(pdu); err != nil {
 		h.log.LogAttrs(context.Background(), slog.LevelError, "send device list failed",
 			slog.Any("err", err))
 	}
@@ -702,6 +796,28 @@ func (h *Handler) handleIORequest(body []byte) {
 		slog.Int("minorFn", int(req.MinorFn)),
 		slog.Int("payloadLen", len(req.Payload)))
 
+	// The payload may share the caller's receive buffer; the queued request
+	// keeps a copy of its own.
+	req.Payload = append([]byte(nil), req.Payload...)
+	h.irpMu.Lock()
+	if h.closed {
+		h.irpMu.Unlock()
+		return
+	}
+	if h.irpBytes+len(req.Payload) > maxQueuedIRPBytes || len(h.irps) >= maxQueuedIRPs {
+		h.irpMu.Unlock()
+		h.log.LogAttrs(context.Background(), slog.LevelWarn, "IO request queue full")
+		h.sendIOCompletion(req.DeviceID, req.CompletionID, StatusInsufficientResources, emptyResponse(req.MajorFn))
+		return
+	}
+	h.irps = append(h.irps, req)
+	h.irpBytes += len(req.Payload)
+	h.irpReady.Signal()
+	h.irpMu.Unlock()
+}
+
+// dispatchIRP hands an I/O request to its device.
+func (h *Handler) dispatchIRP(req *IORequest) {
 	h.mu.Lock()
 	dev, ok := h.devices[req.DeviceID]
 	h.mu.Unlock()
@@ -709,7 +825,7 @@ func (h *Handler) handleIORequest(body []byte) {
 	if !ok {
 		h.log.LogAttrs(context.Background(), slog.LevelWarn, "IO request for unknown device",
 			slog.Int("deviceID", int(req.DeviceID)))
-		h.sendIOCompletion(req.DeviceID, req.CompletionID, StatusNoSuchFile, nil)
+		h.sendIOCompletion(req.DeviceID, req.CompletionID, StatusNoSuchFile, emptyResponse(req.MajorFn))
 		return
 	}
 
@@ -737,7 +853,7 @@ func (h *Handler) sendIOCompletion(deviceID, completionID, ioStatus uint32, outp
 	if len(outputData) > 0 {
 		copy(pdu[hdr:], outputData)
 	}
-	if err := h.sendFn(pdu); err != nil {
+	if err := h.send(pdu); err != nil {
 		h.log.LogAttrs(context.Background(), slog.LevelError, "send IO completion failed",
 			slog.Any("err", err))
 	}
