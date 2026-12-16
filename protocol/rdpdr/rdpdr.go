@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sync"
 	"unicode/utf16"
 )
@@ -137,6 +139,7 @@ const (
 	StatusEndOfFile             uint32 = 0xC0000011
 	StatusUnsuccessful          uint32 = 0xC0000001
 	StatusTooManyOpenedFiles    uint32 = 0xC000011F
+	StatusCannotDelete          uint32 = 0xC0000121
 )
 
 // Create disposition values (MS-SMB2 2.2.13)
@@ -215,9 +218,11 @@ type Handler struct {
 	versionMajor uint16
 	versionMinor uint16
 	computerName string
-	userLoggedOn     bool   // true after Server User Logged On received
-	gotServerCap     bool   // true after Server Core Capability Request received
-	gotIDConfirm     bool   // true after Server Client ID Confirm received
+	userLoggedOn bool // true after Server User Logged On received
+	gotServerCap bool // true after Server Core Capability Request received
+	gotIDConfirm bool // true after Server Client ID Confirm received
+	// drivesAnnounced: the drives went out in this handshake.
+	drivesAnnounced bool
 	serverCapGenVer  uint32 // server's general capability version (1 or 2)
 	serverIOCode1    uint32 // server's ioCode1 from general capability
 	mu           sync.Mutex
@@ -413,6 +418,10 @@ func (h *Handler) handleServerAnnounce(body []byte) {
 	h.versionMajor = binary.LittleEndian.Uint16(body[0:2])
 	h.versionMinor = binary.LittleEndian.Uint16(body[2:4])
 	h.clientID = binary.LittleEndian.Uint32(body[4:8])
+	// A Server Announce starts a handshake, also when the server
+	// runs it again in a session: its capability response and device list
+	// go out once more, and only once. Whether the user is logged on stays.
+	h.gotServerCap, h.gotIDConfirm, h.drivesAnnounced = false, false, false
 
 	h.log.LogAttrs(context.Background(), slog.LevelDebug, "Server Announce",
 		slog.Int("versionMajor", int(h.versionMajor)),
@@ -638,23 +647,38 @@ func (h *Handler) trySendCapAndDeviceList() {
 	// Unless the user is logged on already (the handshake run again
 	// in a session) or the server speaks RDP 5.1 (minor 0x0005), which sends
 	// no User Logged On; both get the drives now, as FreeRDP does.
-	h.sendDeviceListFiltered(h.userLoggedOn || h.versionMinor == 0x0005)
+	announce := (h.userLoggedOn || h.versionMinor == 0x0005) && !h.drivesAnnounced
+	if announce {
+		h.drivesAnnounced = true
+	}
+	h.sendDeviceList(true, announce)
 }
 
 // handleUserLoggedOn processes Server User Logged On and announces disk devices.
 func (h *Handler) handleUserLoggedOn() {
 	h.log.LogAttrs(context.Background(), slog.LevelDebug, "user logged on, announcing drives")
 	h.userLoggedOn = true
-	h.sendDeviceListFiltered(true)
+	// Before this handshake's capability response the drives wait for it;
+	// trySendCapAndDeviceList announces them then.
+	if !h.gotServerCap || !h.gotIDConfirm || h.drivesAnnounced {
+		return
+	}
+	h.drivesAnnounced = true
+	h.sendDeviceList(false, true)
 }
 
-// sendDeviceListFiltered sends DR_CORE_DEVICELIST_ANNOUNCE_REQ.
-// sendDeviceListFiltered sends DR_CORE_DEVICELIST_ANNOUNCE_REQ.
-// When includeDevices is false, sends an empty list (pre-logon).
-// When true, sends all registered devices (post User Logged On).
-// Non-smartcard devices are announced after user logon (MS-RDPEFS 3.2.5.1.4);
-// only smartcards go pre-logon.
+// sendDeviceListFiltered sends the smartcards (pre-logon) or, when
+// includeDevices is set, the other devices (post User Logged On).
 func (h *Handler) sendDeviceListFiltered(includeDevices bool) {
+	h.sendDeviceList(!includeDevices, includeDevices)
+}
+
+// sendDeviceList sends DR_CORE_DEVICELIST_ANNOUNCE_REQ with the smartcards,
+// the other devices, or both, in order of device ID. Non-smartcard devices
+// are announced after user logon (MS-RDPEFS 3.2.5.1.4); smartcards go with
+// the capability response. Both go then when no logon is to come (RDP 5.1)
+// or the user is logged on already (a handshake run again).
+func (h *Handler) sendDeviceList(smartcards, others bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -667,17 +691,10 @@ func (h *Handler) sendDeviceListFiltered(includeDevices bool) {
 
 	var entries []devEntry
 	var prnIdx int
-	for _, dev := range h.devices {
-		// Pre-logon: only announce smartcard devices.
-		// Post-logon: announce all non-smartcard devices (smartcard already announced).
-		if !includeDevices {
-			if dev.Type() != DeviceTypeSmartcard {
-				continue
-			}
-		} else {
-			if dev.Type() == DeviceTypeSmartcard {
-				continue
-			}
+	for _, id := range slices.Sorted(maps.Keys(h.devices)) {
+		dev := h.devices[id]
+		if dev.Type() == DeviceTypeSmartcard && !smartcards || dev.Type() != DeviceTypeSmartcard && !others {
+			continue
 		}
 		var dosName [8]byte
 		name := dev.Name()
