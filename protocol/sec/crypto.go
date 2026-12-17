@@ -55,6 +55,9 @@ type RDPCrypto struct {
 // NewRDPCrypto derives session keys from the client and server randoms and
 // creates a new RDPCrypto ready for encrypt/decrypt operations.
 func NewRDPCrypto(clientRandom, serverRandom []byte, method uint32, log *slog.Logger) (*RDPCrypto, error) {
+	if method == MethodFIPS {
+		return nil, fmt.Errorf("FIPS encryption (3DES) is not supported")
+	}
 	macKey, encKey, decKey := deriveSessionKeys(clientRandom, serverRandom, method)
 
 	encCipher, err := rc4.NewCipher(encKey)

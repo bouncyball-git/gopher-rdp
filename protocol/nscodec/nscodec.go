@@ -56,14 +56,21 @@ func Decompress(dst, planesBuf []byte, width, height int, src []byte, log *slog.
 	cgData := payload[lumaLen+coLen : lumaLen+coLen+cgLen]
 	alphaData := payload[lumaLen+coLen+cgLen : lumaLen+coLen+cgLen+alphaLen]
 
-	lumaSize := width * height
-	var chromaSize int
+	// With chroma subsampling the luma rows are padded to a multiple of 8
+	// and the chroma planes are half of that padded width by half of the
+	// height rounded up to even (MS-RDPNSC 3.1.8.1.3, as FreeRDP's
+	// OrgByteCount); alpha is never padded. These sizes say whether a plane
+	// came raw or run-length encoded, and where its EndData goes.
+	pixels := width * height
+	lumaStride := width
+	lumaSize := pixels
+	chromaSize := pixels
 	if chromaSubLevel == 1 {
-		chromaSize = ((width + 1) / 2) * ((height + 1) / 2)
-	} else {
-		chromaSize = lumaSize
+		lumaStride = (width + 7) &^ 7
+		lumaSize = lumaStride * height
+		chromaSize = (lumaStride / 2) * ((height + 1) / 2)
 	}
-	alphaSize := lumaSize
+	alphaSize := pixels
 
 	// Allocate planes buffer: luma + co + cg + alpha contiguous
 	planesTotal := lumaSize + chromaSize + chromaSize + alphaSize
@@ -97,7 +104,7 @@ func Decompress(dst, planesBuf []byte, width, height int, src []byte, log *slog.
 	}
 
 	// Output BGRX
-	dstSize := lumaSize * 4
+	dstSize := pixels * 4
 	if cap(dst) >= dstSize {
 		dst = dst[:dstSize]
 	} else {
@@ -105,9 +112,9 @@ func Decompress(dst, planesBuf []byte, width, height int, src []byte, log *slog.
 	}
 
 	if chromaSubLevel == 1 {
-		convertSubsampled(dst, lumaPlane, coPlane, cgPlane, alphaPlane, width, height, colorLossLevel)
+		convertSubsampled(dst, lumaPlane, coPlane, cgPlane, alphaPlane, width, height, lumaStride, colorLossLevel)
 	} else {
-		convertDirect(dst, lumaPlane, coPlane, cgPlane, alphaPlane, lumaSize, colorLossLevel)
+		convertDirect(dst, lumaPlane, coPlane, cgPlane, alphaPlane, pixels, colorLossLevel)
 	}
 
 	return dst, planesBuf, nil
@@ -232,22 +239,18 @@ func convertDirect(dst, luma, co, cg, alpha []byte, pixelCount int, colorLossLev
 }
 
 // convertSubsampled converts YCoCg planes to RGBA with 2x2 chroma subsampling.
-func convertSubsampled(dst, luma, co, cg, alpha []byte, width, height int, colorLossLevel byte) {
+// Luma rows are lumaStride apart, chroma rows lumaStride/2, alpha rows width.
+func convertSubsampled(dst, luma, co, cg, alpha []byte, width, height, lumaStride int, colorLossLevel byte) {
 	shift := colorLossLevel - 1
-	chromaW := (width + 1) / 2
-	// BCE: prove all plane and dst accesses are in-bounds.
-	_ = luma[width*height-1]
-	_ = alpha[width*height-1]
-	_ = co[((height-1)/2)*chromaW+(width-1)/2]
-	_ = cg[((height-1)/2)*chromaW+(width-1)/2]
-	_ = dst[width*height*4-1]
+	chromaW := lumaStride / 2
 	di := 0
-	lumaOff := 0
 	for row := 0; row < height; row++ {
+		lumaRow := luma[row*lumaStride : row*lumaStride+width]
+		alphaRow := alpha[row*width : row*width+width]
 		chromaBase := (row / 2) * chromaW
 		for col := 0; col < width; col++ {
 			chromaIdx := chromaBase + col/2
-			y := int16(luma[lumaOff])
+			y := int16(lumaRow[col])
 			coVal := int16(int8(co[chromaIdx] << shift))
 			cgVal := int16(int8(cg[chromaIdx] << shift))
 
@@ -255,9 +258,8 @@ func convertSubsampled(dst, luma, co, cg, alpha []byte, width, height int, color
 			d[0] = clampByte(y + coVal - cgVal)
 			d[1] = clampByte(y + cgVal)
 			d[2] = clampByte(y - coVal - cgVal)
-			d[3] = alpha[lumaOff]
+			d[3] = alphaRow[col]
 			di += 4
-			lumaOff++
 		}
 	}
 }
